@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use regex::{Regex, RegexBuilder};
 
@@ -12,7 +12,13 @@ pub struct TextReplacement {
 
 #[derive(Clone)]
 struct CompiledRule {
-    matcher: Regex,
+    phrase: String,
+    /// `phrase` in lowercase when it is ASCII, to rule it out of a text
+    /// without compiling its matcher.
+    ascii: Option<String>,
+    /// Compiled by the first text that may hold the phrase. `None` is a
+    /// phrase too long to compile, which never matches.
+    matcher: OnceLock<Option<Regex>>,
     output: String,
     /// A protection rule wins its match but writes back exactly the text it
     /// matched, so a replacement rule cannot rewrite a term from inside it.
@@ -25,16 +31,18 @@ struct Candidate {
     rule: usize,
 }
 
+/// Clones share their rules, so a matcher compiled for one dictation serves
+/// the next.
 #[derive(Clone, Default)]
 pub(crate) struct ReplacementSet {
-    rules: Vec<CompiledRule>,
+    rules: Arc<[CompiledRule]>,
 }
 
 impl ReplacementSet {
     pub(crate) fn new(rules: &[TextReplacement]) -> Self {
         let rules = rules
             .iter()
-            .filter_map(|rule| compile(&rule.matched_phrase, &rule.output, false))
+            .filter_map(|rule| CompiledRule::new(&rule.matched_phrase, &rule.output, false))
             .collect();
         Self { rules }
     }
@@ -44,23 +52,29 @@ impl ReplacementSet {
     /// slice), so a replacement rule cannot rewrite a protected term or
     /// change its casing. Protection comes before the replacement rules, so
     /// it also wins a tie.
-    pub(crate) fn protecting(mut self, phrases: &[&str]) -> Self {
-        let mut protection = phrases
+    pub(crate) fn protecting(self, phrases: &[&str]) -> Self {
+        let rules = phrases
             .iter()
-            .filter_map(|phrase| compile(phrase, "", true))
-            .collect::<Vec<_>>();
-        protection.append(&mut self.rules);
-        self.rules = protection;
-        self
+            .filter_map(|phrase| CompiledRule::new(phrase, "", true))
+            .chain(self.rules.iter().cloned())
+            .collect();
+        Self { rules }
     }
 
     pub(crate) fn replace(&self, text: &str) -> String {
+        if self.rules.is_empty() {
+            return text.into();
+        }
+        let lowercase = ascii_lowercase(text);
         let mut candidates = self
             .rules
             .iter()
             .enumerate()
-            .flat_map(|(rule, replacement)| {
-                phrase_matches(&replacement.matcher, text).map(move |(start, end)| Candidate {
+            .filter_map(|(rule, replacement)| {
+                Some((rule, replacement.matcher_for(lowercase.as_deref())?))
+            })
+            .flat_map(|(rule, matcher)| {
+                phrase_matches(matcher, text).map(move |(start, end)| Candidate {
                     start,
                     end,
                     rule,
@@ -163,23 +177,45 @@ impl ReplacementSet {
     }
 }
 
-/// Compiles one phrase, case-insensitively. A protection rule keeps the
-/// matched text, so its output is never written.
-fn compile(phrase: &str, output: &str, protected: bool) -> Option<CompiledRule> {
-    let phrase = phrase.trim();
-    if phrase.is_empty() {
-        return None;
-    }
-    RegexBuilder::new(&regex::escape(phrase))
-        .case_insensitive(true)
-        .unicode(true)
-        .build()
-        .ok()
-        .map(|matcher| CompiledRule {
-            matcher,
+impl CompiledRule {
+    /// One phrase, matched case-insensitively. A protection rule keeps the
+    /// matched text, so its output is never written.
+    fn new(phrase: &str, output: &str, protected: bool) -> Option<Self> {
+        let phrase = phrase.trim();
+        (!phrase.is_empty()).then(|| Self {
+            phrase: phrase.to_string(),
+            ascii: phrase.is_ascii().then(|| phrase.to_ascii_lowercase()),
+            matcher: OnceLock::new(),
             output: output.to_string(),
             protected,
         })
+    }
+
+    /// The matcher, unless `lowercase` ([`ascii_lowercase`]) shows that the
+    /// phrase is not in the text.
+    fn matcher_for(&self, lowercase: Option<&str>) -> Option<&Regex> {
+        if let (Some(text), Some(phrase)) = (lowercase, &self.ascii)
+            && !text.contains(phrase.as_str())
+        {
+            return None;
+        }
+        self.matcher
+            .get_or_init(|| {
+                RegexBuilder::new(&regex::escape(&self.phrase))
+                    .case_insensitive(true)
+                    .unicode(true)
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+}
+
+/// `text` with its ASCII letters in lowercase, or `None` when it holds one of
+/// the two other characters that match an ASCII letter in any case: `ſ` (s)
+/// and the Kelvin sign (k).
+fn ascii_lowercase(text: &str) -> Option<String> {
+    (!text.contains(['\u{17f}', '\u{212a}'])).then(|| text.to_ascii_lowercase())
 }
 
 const HORIZONTAL_WHITESPACE: [char; 2] = [' ', '\t'];
@@ -279,6 +315,35 @@ mod tests {
             matched_phrase: matched_phrase.into(),
             output: output.into(),
         }
+    }
+
+    #[test]
+    fn phrases_match_whole_words_in_any_case_and_the_longest_wins() {
+        let replacements = ReplacementSet::new(&[
+            rule("desk", "table"),
+            rule("desk lamp", "light"),
+            rule("ÉCOLE", "school"),
+        ]);
+        for (text, expected) in [
+            ("a DESK", "a table"),
+            // `ſ` and the Kelvin sign fold to ASCII letters.
+            ("a deſ\u{212a}", "a table"),
+            ("desktop desk_2", "desktop desk_2"),
+            ("desktop, Desk Lamp, desk", "desktop, light, table"),
+            ("une école, a desk", "une school, a table"),
+        ] {
+            assert_eq!(replacements.replace(text), expected);
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_phrases_an_earlier_text_compiled() {
+        let replacements = ReplacementSet::new(&[rule("desk", "table"), rule("lamp", "light")]);
+        assert_eq!(replacements.clone().replace("a desk"), "a table");
+        let compiled = |rule: &CompiledRule| rule.matcher.get().is_some();
+        assert!(compiled(&replacements.rules[0]));
+        assert!(!compiled(&replacements.rules[1]), "no text held it yet");
+        assert_eq!(replacements.replace("a desk, a lamp"), "a table, a light");
     }
 
     #[test]
