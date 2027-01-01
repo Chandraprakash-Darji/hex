@@ -113,10 +113,13 @@ pub(super) fn write_stream_headers(
     stream.flush()
 }
 
-pub(super) fn write_sse(stream: &mut TcpStream, value: &impl Serialize) -> std::io::Result<()> {
-    stream.write_all(b"data: ")?;
-    serde_json::to_writer(&mut *stream, value)?;
-    stream.write_all(b"\n\n")?;
+pub(super) fn write_sse(stream: &mut impl Write, value: &impl Serialize) -> std::io::Result<()> {
+    // The socket is unbuffered and has no delay: one write is one packet,
+    // where serde_json would send each token on its own.
+    let mut event = b"data: ".to_vec();
+    serde_json::to_writer(&mut event, value)?;
+    event.extend_from_slice(b"\n\n");
+    stream.write_all(&event)?;
     stream.flush()
 }
 
@@ -317,20 +320,63 @@ pub(super) fn read_request_until(
 }
 
 pub(super) fn write_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     response: HttpResponse,
 ) -> std::io::Result<()> {
+    let mut message = Vec::with_capacity(256 + response.body.len());
     write!(
-        stream,
+        message,
         "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n",
         response.status,
         response.reason,
         response.body.len()
     )?;
     if let Some(content_type) = response.content_type {
-        write!(stream, "Content-Type: {content_type}\r\n")?;
+        write!(message, "Content-Type: {content_type}\r\n")?;
     }
-    stream.write_all(b"\r\n")?;
-    stream.write_all(&response.body)?;
+    message.extend_from_slice(b"\r\n");
+    message.extend_from_slice(&response.body);
+    stream.write_all(&message)?;
     stream.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keeps each write apart, as a socket without delay sends it.
+    #[derive(Default)]
+    struct Packets(Vec<String>);
+
+    impl Write for Packets {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.push(String::from_utf8(bytes.to_vec()).unwrap());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_event_is_one_write() {
+        let mut packets = Packets::default();
+        write_sse(&mut packets, &serde_json::json!({ "words": ["so", 1] })).unwrap();
+        assert_eq!(packets.0, ["data: {\"words\":[\"so\",1]}\n\n"]);
+    }
+
+    #[test]
+    fn a_response_is_one_write() {
+        let mut packets = Packets::default();
+        write_response(&mut packets, HttpResponse::code(404, "not_found")).unwrap();
+        write_response(&mut packets, HttpResponse::empty(204)).unwrap();
+        assert_eq!(
+            packets.0,
+            [
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 20\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nContent-Type: application/json\r\n\r\n{\"code\":\"not_found\"}",
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+            ]
+        );
+    }
 }
