@@ -223,7 +223,8 @@ fn field_contains(field: &str, needle: &str, scratch: &mut String) -> bool {
             return false;
         }
         scratch.clear();
-        scratch.extend(field.chars().map(|c| c.to_ascii_lowercase()));
+        scratch.push_str(field);
+        scratch.make_ascii_lowercase();
         scratch.contains(needle)
     } else {
         field.to_lowercase().contains(needle)
@@ -1136,6 +1137,25 @@ mod tests {
         assert_eq!(ids("same words"), [same]);
         assert_eq!(ids("RAW rewritten"), [rewritten]);
         assert_eq!(ids("no such phrase"), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn search_ignores_case_across_ascii_and_accented_entries() {
+        let path = temp_path("search-case");
+        let mut store = HistoryStore::open(path, HistoryRetention::Week, 0);
+        // Long, then accented, then short: one search reuses its buffer.
+        let long = store.record(draft("Ship The CAFE Menu Today"), 1_000);
+        let accented = store.record(draft("Ship the CAFÉ menu"), 2_000);
+        let short = store.record(draft("CAFE"), 3_000);
+        let [long, accented, short] = [long, accented, short].map(|id| id.unwrap().unwrap());
+        let ids = |query: &str| -> Vec<u64> {
+            let found = store.search(query, 4_000);
+            found.iter().map(|entry| entry.id).collect()
+        };
+        assert_eq!(ids("cafe"), [short, long]);
+        assert_eq!(ids("Café MENU"), [accented]);
+        assert_eq!(ids("the caf"), [accented, long]);
+        assert_eq!(ids("menu today"), [long]);
     }
 
     #[test]
