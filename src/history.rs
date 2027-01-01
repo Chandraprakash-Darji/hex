@@ -13,6 +13,7 @@
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -266,7 +267,15 @@ pub fn dictation_model() -> Option<String> {
 struct SavedHistory<'a> {
     version: u32,
     next_id: u64,
-    entries: &'a [HistoryEntry],
+    #[serde(serialize_with = "serialize_entries")]
+    entries: &'a [Arc<HistoryEntry>],
+}
+
+fn serialize_entries<S: serde::Serializer>(
+    entries: &&[Arc<HistoryEntry>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(entries.iter().map(Arc::as_ref))
 }
 
 #[derive(Deserialize)]
@@ -317,8 +326,9 @@ pub struct HistoryStore {
     /// `labs.dictation_audio_max_count`), read at each prune.
     recording_count_cap: fn() -> Option<usize>,
     /// Copy-on-write with `disk_entries` and in-flight save snapshots so loading
-    /// and snapshotting do not duplicate up to 16 MiB of retained history.
-    entries: std::sync::Arc<Vec<HistoryEntry>>,
+    /// and snapshotting do not duplicate up to 16 MiB of retained history. Each
+    /// entry is shared too, so a change after a save copies pointers, not text.
+    entries: Arc<Vec<Arc<HistoryEntry>>>,
     next_id: u64,
     retention: HistoryRetention,
     prune_pending: bool,
@@ -328,7 +338,7 @@ pub struct HistoryStore {
     /// rereads the file when another process changed it.
     file_state: Option<(SystemTime, u64)>,
     /// Last disk snapshot, for merging external edits with deferred local records.
-    disk_entries: std::sync::Arc<Vec<HistoryEntry>>,
+    disk_entries: Arc<Vec<Arc<HistoryEntry>>>,
     /// Changes whenever what a search could return may have changed: a
     /// record, delete, edit, clear, prune, retention change, or a reread of
     /// another process's write. The History pane searches again only then.
@@ -339,6 +349,10 @@ pub struct HistoryStore {
     /// Deferred changes not yet on disk.
     unsaved: bool,
     deferred: deferred::Deferred,
+}
+
+fn shared(entries: Vec<HistoryEntry>) -> Arc<Vec<Arc<HistoryEntry>>> {
+    Arc::new(entries.into_iter().map(Arc::new).collect())
 }
 
 fn file_state(path: &std::path::Path) -> Option<(SystemTime, u64)> {
@@ -372,8 +386,12 @@ impl HistoryStore {
         }
     }
 
-    pub(super) fn entries_mut(&mut self) -> &mut Vec<HistoryEntry> {
-        std::sync::Arc::make_mut(&mut self.entries)
+    pub(super) fn entries_mut(&mut self) -> &mut Vec<Arc<HistoryEntry>> {
+        Arc::make_mut(&mut self.entries)
+    }
+
+    pub(super) fn entry_mut(&mut self, index: usize) -> &mut HistoryEntry {
+        Arc::make_mut(&mut self.entries_mut()[index])
     }
 
     fn load_from_disk(&mut self) {
@@ -386,7 +404,7 @@ impl HistoryStore {
                         .next_id
                         .max(max_entry_id.map_or(1, |id| id.saturating_add(1)));
                     loaded.entries.sort_by_key(|entry| entry.id);
-                    let shared = std::sync::Arc::new(loaded.entries);
+                    let shared = shared(loaded.entries);
                     self.disk_entries = std::sync::Arc::clone(&shared);
                     self.entries = shared;
                 }
@@ -476,7 +494,7 @@ impl HistoryStore {
             .max(loaded.next_id)
             .max(max_entry_id.map_or(1, |id| id.saturating_add(1)));
         loaded.entries.sort_by_key(|entry| entry.id);
-        let shared = std::sync::Arc::new(loaded.entries);
+        let shared = shared(loaded.entries);
         self.disk_entries = std::sync::Arc::clone(&shared);
         self.entries = shared;
         self.touch();
@@ -540,7 +558,7 @@ impl HistoryStore {
                 })
             }
         });
-        self.entries_mut().push(HistoryEntry {
+        self.entries_mut().push(Arc::new(HistoryEntry {
             cancelled,
             id,
             timestamp_ms: now_ms,
@@ -571,7 +589,7 @@ impl HistoryStore {
             language: None,
             text_ms: None,
             versions: Vec::new(),
-        });
+        }));
         self.prune(now_ms);
         self.save_record()?;
         // Labs › Dictation stats: a daily rollup that outlives retention. It
@@ -660,7 +678,7 @@ impl HistoryStore {
                 kept.push(entry);
             }
         }
-        self.entries = std::sync::Arc::new(kept);
+        self.entries = Arc::new(kept);
         let count = removed.len();
         if let Err(error) = self.persist() {
             let entries = self.entries_mut();
@@ -703,11 +721,11 @@ impl HistoryStore {
         let Some(index) = self.entries.iter().position(|entry| entry.id == id) else {
             return Ok(false);
         };
-        let mut updated = self.entries[index].clone();
+        let mut updated = HistoryEntry::clone(&self.entries[index]);
         if !change(&mut updated) {
             return Ok(false);
         }
-        let previous = std::mem::replace(&mut self.entries_mut()[index], updated);
+        let previous = std::mem::replace(&mut self.entries_mut()[index], Arc::new(updated));
         if let Err(error) = self.persist() {
             self.entries_mut()[index] = previous;
             return Err(error);
@@ -802,7 +820,7 @@ impl HistoryStore {
 
     /// All entries, newest first.
     pub fn entries(&self) -> impl Iterator<Item = &HistoryEntry> {
-        self.entries.iter().rev()
+        self.entries.iter().rev().map(Arc::as_ref)
     }
 
     /// Where Labs › Dictation stats keeps its daily rollup.
@@ -831,7 +849,10 @@ impl HistoryStore {
 
     #[cfg(test)]
     pub fn entry(&self, id: u64) -> Option<&HistoryEntry> {
-        self.entries.iter().find(|entry| entry.id == id)
+        self.entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(Arc::as_ref)
     }
 
     #[cfg(test)]
@@ -920,7 +941,7 @@ impl HistoryStore {
             self.entries_mut().drain(..excess);
             changed = true;
         }
-        let mut total: usize = self.entries.iter().map(HistoryEntry::text_bytes).sum();
+        let mut total: usize = self.entries.iter().map(|entry| entry.text_bytes()).sum();
         let mut remove = 0;
         while total > MAX_TOTAL_TEXT_BYTES && remove + 1 < self.entries.len() {
             total -= self.entries[remove].text_bytes();
@@ -940,7 +961,7 @@ impl HistoryStore {
                 }
                 if entry.has_recording() {
                     recorded -= entry.recording_bytes;
-                    entry.recording_bytes = 0;
+                    Arc::make_mut(entry).recording_bytes = 0;
                     changed = true;
                 }
             }
@@ -959,7 +980,7 @@ impl HistoryStore {
                         break;
                     }
                     if entry.has_recording() {
-                        entry.recording_bytes = 0;
+                        Arc::make_mut(entry).recording_bytes = 0;
                         excess -= 1;
                     }
                 }
@@ -988,7 +1009,7 @@ impl HistoryStore {
         else {
             return Ok(false);
         };
-        self.entries_mut()[index].kind = HistoryKind::Dictation;
+        self.entry_mut(index).kind = HistoryKind::Dictation;
         self.save_record()?;
         Ok(true)
     }
@@ -1159,6 +1180,68 @@ mod tests {
     }
 
     #[test]
+    fn editing_or_deleting_an_entry_leaves_an_earlier_shared_copy_alone() {
+        let path = temp_path("shared-entries");
+        let mut store = HistoryStore::open(path, HistoryRetention::Week, 0);
+        for text in ["first", "second", "third"] {
+            store.record(draft(text), 1_000).unwrap();
+        }
+        // What a save in flight, or the last disk snapshot, still holds.
+        let earlier = Arc::clone(&store.entries);
+        let fixed = Transcript {
+            text: "changed".into(),
+            model: None,
+            language: None,
+        };
+        assert!(store.replace_text(1, fixed, 2_000).unwrap());
+        assert!(store.delete(2).unwrap());
+        store.entry_mut(1).recording_bytes = 7;
+
+        let texts = |entries: &[Arc<HistoryEntry>]| -> Vec<(String, u64)> {
+            let text =
+                |entry: &Arc<HistoryEntry>| (entry.final_text.clone(), entry.recording_bytes);
+            entries.iter().map(text).collect()
+        };
+        assert_eq!(
+            texts(&earlier),
+            [
+                ("first".into(), 0),
+                ("second".into(), 0),
+                ("third".into(), 0)
+            ]
+        );
+        assert_eq!(
+            texts(&store.entries),
+            [("changed".into(), 0), ("third".into(), 7)]
+        );
+    }
+
+    #[test]
+    fn saved_history_keeps_its_json() {
+        let path = temp_path("saved-json");
+        let mut store = HistoryStore::open(path.clone(), HistoryRetention::Forever, 0);
+        let plain = |text: &str| HistoryDraft {
+            processing: None,
+            ..draft(text)
+        };
+        store.record(plain("one"), 1_000).unwrap();
+        store.record(plain("two"), 2_000).unwrap();
+        let entry = |id: u64, text: &str| {
+            format!(
+                r#"{{"id":{id},"timestamp_ms":{id}000,"kind":"dictation","raw_text":"raw {text}","final_text":"{text}","application":"Zed","audio_ms":900,"inference_ms":80,"total_ms":1100}}"#
+            )
+        };
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!(
+                r#"{{"version":1,"next_id":3,"entries":[{},{}]}}"#,
+                entry(1, "one"),
+                entry(2, "two")
+            )
+        );
+    }
+
+    #[test]
     fn the_newest_kept_recording_skips_entries_without_audio_or_without_the_file() {
         let path = temp_path("newest-recording");
         let mut store = HistoryStore::open(path, HistoryRetention::Day, 0);
@@ -1228,9 +1311,11 @@ mod tests {
         // The entry cap takes the oldest entry's audio with it.
         store.entries = std::sync::Arc::new(
             (0..MAX_ENTRIES + 1)
-                .map(|offset| HistoryEntry {
-                    id: kept + offset as u64,
-                    ..store.entries[0].clone()
+                .map(|offset| {
+                    Arc::new(HistoryEntry {
+                        id: kept + offset as u64,
+                        ..HistoryEntry::clone(&store.entries[0])
+                    })
                 })
                 .collect(),
         );
@@ -1685,9 +1770,11 @@ mod tests {
         store.record(draft("entry"), 0).unwrap();
         store.entries = std::sync::Arc::new(
             (0..MAX_ENTRIES + 5)
-                .map(|id| HistoryEntry {
-                    id: id as u64,
-                    ..store.entries[0].clone()
+                .map(|id| {
+                    Arc::new(HistoryEntry {
+                        id: id as u64,
+                        ..HistoryEntry::clone(&store.entries[0])
+                    })
                 })
                 .collect(),
         );
@@ -1711,9 +1798,11 @@ mod tests {
         store.record(draft(&big), 0).unwrap();
         store.entries = std::sync::Arc::new(
             (0..fits + 3)
-                .map(|id| HistoryEntry {
-                    id: id as u64,
-                    ..store.entries[0].clone()
+                .map(|id| {
+                    Arc::new(HistoryEntry {
+                        id: id as u64,
+                        ..HistoryEntry::clone(&store.entries[0])
+                    })
                 })
                 .collect(),
         );

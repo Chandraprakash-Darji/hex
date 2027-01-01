@@ -6,7 +6,7 @@ use std::sync::Mutex;
 pub(super) struct Snapshot {
     path: PathBuf,
     recordings: PathBuf,
-    entries: std::sync::Arc<Vec<HistoryEntry>>,
+    entries: Arc<Vec<Arc<HistoryEntry>>>,
     next_id: u64,
     revision: u64,
     #[cfg(test)]
@@ -178,7 +178,7 @@ fn refresh_inner(store: &Mutex<HistoryStore>, merge_local: bool) {
             .max()
             .unwrap_or(1),
     );
-    let shared = std::sync::Arc::new(loaded.entries);
+    let shared = shared(loaded.entries);
     if store.unsaved || store.prune_pending {
         let entries = merge_entries(&store.disk_entries, &store.entries, &shared);
         if entries != *store.entries {
@@ -198,10 +198,10 @@ fn refresh_inner(store: &Mutex<HistoryStore>, merge_local: bool) {
 /// freshly queued dictation must not resurrect an externally deleted entry.
 /// Conflicting edits keep the local edit, as the previous read-then-write did.
 fn merge_entries(
-    base: &[HistoryEntry],
-    local: &[HistoryEntry],
-    external: &[HistoryEntry],
-) -> Vec<HistoryEntry> {
+    base: &[Arc<HistoryEntry>],
+    local: &[Arc<HistoryEntry>],
+    external: &[Arc<HistoryEntry>],
+) -> Vec<Arc<HistoryEntry>> {
     use std::collections::BTreeMap;
     let base: BTreeMap<_, _> = base.iter().map(|entry| (entry.id, entry)).collect();
     let local: BTreeMap<_, _> = local.iter().map(|entry| (entry.id, entry)).collect();

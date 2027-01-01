@@ -322,7 +322,10 @@ impl HistoryStore {
         summarize(
             self.entries
                 .iter()
-                .filter(|entry| cutoff.is_none_or(|cutoff| entry.timestamp_ms >= cutoff)),
+                .map(AsRef::as_ref)
+                .filter(|entry: &&HistoryEntry| {
+                    cutoff.is_none_or(|cutoff| entry.timestamp_ms >= cutoff)
+                }),
             local_day(now_ms),
             |ts| lookup(ts).0,
             |ts| lookup(ts).1,
